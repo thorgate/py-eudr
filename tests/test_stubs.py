@@ -208,3 +208,41 @@ def test_public_names_pass_mypy_strict():
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _method_signatures(body):
+    """Public method name -> (positional, keyword-only, defaults, keyword defaults)."""
+    signatures = {}
+    for node in body:
+        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+            continue
+        if any(ast.unparse(d) == "property" for d in node.decorator_list):
+            continue
+        args = node.args
+        signatures[node.name] = (
+            [arg.arg for arg in args.posonlyargs + args.args],
+            [arg.arg for arg in args.kwonlyargs],
+            [ast.dump(default) for default in args.defaults],
+            [None if d is None else ast.dump(d) for d in args.kw_defaults],
+        )
+    return signatures
+
+
+def test_typed_client_signatures_match_runtime():
+    """ClientV3/ClientV4 redeclare the shared methods under TYPE_CHECKING with version
+    specific types; type checkers only see those, so they must match the runtime ones."""
+    with open(os.path.join(ROOT, "py_eudr", "client.py"), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    runtime = _method_signatures(classes["_VersionedClient"].body)
+    for name in ("ClientV3", "ClientV4"):
+        (typing_block,) = [
+            node
+            for node in classes[name].body
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "t.TYPE_CHECKING"
+        ]
+        typed = _method_signatures(typing_block.body)
+        # test_echo is fully typed on the shared class.
+        assert set(typed) == set(runtime) - {"test_echo"}, name
+        for method, signature in typed.items():
+            assert signature == runtime[method], f"{name}.{method}"
