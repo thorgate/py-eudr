@@ -18,9 +18,8 @@ from py_eudr.base import (
     SimplifiedDeclarationClientV4,
     VerifyDeclarationClientV3,
     VerifyDeclarationClientV4,
+    authenticate_not_supported,
     default_settings,
-    warn_on_mixed_credentials,
-    warn_on_replaced_credentials,
 )
 from py_eudr.exceptions import translate_fault
 from py_eudr.transport import make_transport
@@ -203,24 +202,14 @@ class _VersionedClient:
         username: str,
         authentication_key: str,
         client_id: t.Optional[str] = None,
-    ) -> t.Any:
-        """Set the credentials of this client instance, shared by all threads and tasks.
+    ) -> t.NoReturn:
+        """Not supported: always raises :class:`py_eudr.exceptions.EUDRError`.
 
-        Nothing is stored in the current context; :meth:`authenticated` overrides
-        these credentials. For concurrent requests on behalf of different users use
-        :meth:`authenticated`; a :class:`RuntimeWarning` is emitted when different
-        credentials replace already-set ones.
+        Credentials stored on a shared client would be used by every thread, so a
+        request could be sent with another user's credentials. Use
+        ``with client.authenticated(...)`` instead.
         """
-        warn_on_replaced_credentials(
-            self.echo_client, username, authentication_key, client_id
-        )
-        for client in self._clients:
-            client._set_credentials(
-                username=username,
-                authentication_key=authentication_key,
-                client_id=client_id,
-            )
-        return self
+        authenticate_not_supported()
 
     def authenticated(
         self,
@@ -229,15 +218,17 @@ class _VersionedClient:
         authentication_key: str,
         client_id: t.Optional[str] = None,
     ) -> t.ContextManager[t.Any]:
-        """Use the given credentials inside the ``with`` block (thread and async safe).
+        """Use the given credentials for the calls inside the ``with`` block.
 
-        Credentials are kept in context variables, so one client instance can be shared
-        between threads and asyncio tasks using different credentials. Threads that
-        do not copy the context (``run_in_executor``, plain threads) use the instance
-        credentials set by :meth:`authenticate` instead; a :class:`RuntimeWarning` is
-        emitted when those are set.
+        Credentials are kept in context variables (current thread or asyncio task) and
+        removed when the block ends, so one client instance can serve requests for
+        different users concurrently. Code run in another thread sees them only when
+        the context is copied (``asyncio.to_thread`` and
+        ``contextvars.copy_context().run`` do, ``loop.run_in_executor`` and plain
+        threads do not); without them its calls raise :class:`py_eudr.EUDRError`.
         """
-        warn_on_mixed_credentials(self.echo_client)
+        # A separate generator, so that ClientV3/ClientV4 can declare a narrower
+        # return type for type checkers.
         return self._authenticated(
             username=username,
             authentication_key=authentication_key,
@@ -255,7 +246,7 @@ class _VersionedClient:
         with ExitStack() as stack:
             for client in self._clients:
                 stack.enter_context(
-                    client._authenticated_context(
+                    client.authenticated(
                         username=username,
                         authentication_key=authentication_key,
                         client_id=client_id,
@@ -499,13 +490,6 @@ class ClientV3(_VersionedClient):
     if t.TYPE_CHECKING:
         types: v3.V3Types
 
-        def authenticate(
-            self,
-            *,
-            username: str,
-            authentication_key: str,
-            client_id: t.Optional[str] = None,
-        ) -> "ClientV3": ...
         def authenticated(
             self,
             *,
@@ -593,13 +577,6 @@ class ClientV4(_VersionedClient):
     if t.TYPE_CHECKING:
         types: v4.V4Types
 
-        def authenticate(
-            self,
-            *,
-            username: str,
-            authentication_key: str,
-            client_id: t.Optional[str] = None,
-        ) -> "ClientV4": ...
         def authenticated(
             self,
             *,

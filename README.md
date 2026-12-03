@@ -61,29 +61,23 @@ with client.authenticated(username="...", authentication_key="...") as c:
     c.verify_declaration("<reference number>", "<verification number>")
 ```
 
-A client instance is relatively expensive to build, so build it once and share it.
-Credentials can be set in two ways:
+Build a client once and share it between threads and tasks: building one parses the
+bundled schemas (about 20 ms), and a shared client reuses its HTTPS connections.
 
-* `client.authenticate(username=..., authentication_key=...)` sets them on the instance;
-  every thread and task uses them. Nothing is stored in the current context. Use it for a
-  single set of credentials: replacing them while other requests run would send those
-  requests with the new credentials, so `authenticate()` emits a `RuntimeWarning` when
-  different credentials replace already-set ones.
-* `with client.authenticated(...)` sets them in the current context (thread or asyncio
-  task) only, overriding the instance credentials, so concurrent tasks can use different
-  credentials with one instance. Work handed to other threads sees them only when the
-  context is copied: `asyncio.to_thread` and `contextvars.copy_context().run(...)` do,
-  `loop.run_in_executor` and plain threads do not. **For multi-tenant use (requests on
-  behalf of different users), always use `authenticated()`.**
+Credentials are passed per request with `with client.authenticated(...)`. They apply to
+the calls inside the block, in the current thread or asyncio task only, and are removed
+when the block ends (also on an exception), so requests for different users can run
+concurrently on one client. Work handed to another thread sees them only when the
+context is copied: `asyncio.to_thread` and `contextvars.copy_context().run(...)` do,
+`loop.run_in_executor` and plain threads do not.
 
-Combining both is possible but easy to get wrong: inside `with authenticated(B)`, work
-dispatched to a thread that does not copy the context runs with the instance credentials
-`A` set by `authenticate()`, i.e. as the wrong user. `authenticated()` therefore emits a
-`RuntimeWarning` when instance credentials are set.
-
-A call without credentials raises `py_eudr.EUDRError` instead of sending an
-unauthenticated request; this also applies to zeep's `create_message()` on the service
-clients.
+A call without credentials (outside a `with` block) raises `py_eudr.EUDRError` instead of
+sending an unauthenticated request; this also applies to zeep's `create_message()` on the
+service clients. Credentials are never stored on the client itself: `authenticate()` (on
+the client and on the service clients), assigning `wsse` and `set_default_soapheaders()`
+raise `EUDRError`. A shared client's own credentials would be used by every thread, so
+concurrent requests could be sent with another user's credentials; see
+[Known issues](#known-issues).
 The `webServiceClientId` header defaults to `eudr-test` on acceptance and
 `eudr-repository` on production; pass `client_id=` to override it.
 
@@ -204,6 +198,59 @@ except BusinessRulesError as error:
 * zeep does not check XSD facets (lengths, patterns) before sending; the server rejects
   such requests. Note that V3 limits the SD `internalReferenceNumber` to 14 characters
   (V4: 50).
+
+### Known issues
+
+#### `authenticate()` with several users could send requests as the wrong user
+
+**Affects 1.0.0.dev1. Fix: option 2 below, implemented and pending review.**
+
+In 1.0.0.dev1, `authenticate()` stores the credentials on the client object, and a client
+is usually shared by the whole process. When requests for different users run at the same
+time (threads or asyncio tasks) and each calls `authenticate()`, a request is sent with
+the credentials of whichever user called `authenticate()` last: the statement itself is
+unchanged, but it is submitted under another user's account. No error is raised; the
+`RuntimeWarning` is shown only once per call site.
+
+It needs requests that overlap in time. Once they do, any I/O between `authenticate()`
+and the call (e.g. a database query) is enough: in offline tests with 1 ms of I/O in
+between, 614 of 640 concurrent requests were sent as another user.
+
+Not affected: `with client.authenticated(...)` per request, `authenticate()` called once
+with a single account, and processes that handle one request at a time. On 1.0.0.dev1,
+use `authenticated()` whenever a process sends for several users:
+
+```python
+with client.authenticated(
+    username=user.eudr_username, authentication_key=user.eudr_key
+):
+    client.submit_dds("OPERATOR", statement)
+```
+
+Options:
+
+1. **A new client per request, managed by the library** (not chosen). py-eudr creates the
+   client for each call, so applications can no longer share one. Building a client takes
+   about 20 ms and 2 MB, and without a shared `requests.Session` each request opens a new
+   HTTPS connection. Applications that already use `authenticated()` correctly lose the
+   shared client for no gain.
+2. **Credentials only through `with client.authenticated(...)`: chosen and implemented,
+   pending review.** `authenticate()` is kept but always raises `EUDRError` (on the client
+   and on the service clients), and so do assigning `wsse` and `set_default_soapheaders()`;
+   calls outside a `with` block raise `EUDRError`, as unauthenticated calls already did.
+   Sending as the wrong user becomes impossible; single-account applications have to wrap
+   their calls in `with`, and code calling `authenticate()` breaks (see the CHANGELOG).
+3. **Keep each request's credentials from changing while it is prepared** (not chosen).
+   The library cannot tell which `authenticate()` call belongs to which request;
+   remembering them per request is what `authenticated()` does. Doing it automatically
+   for `authenticate()` means storing them per thread/task again, as in 0.1.0, which
+   brings back the 0.1.0 problem: threads that did not call `authenticate()` send requests
+   without credentials.
+
+Also considered (not chosen): `authenticate()` raises only when it would replace different
+credentials. Single-account applications could keep calling it once at startup, while the
+second user's `authenticate()` would fail instead of silently replacing the first user's
+credentials (two first calls at the same moment would still need a lock).
 
 ### V3 and V4
 

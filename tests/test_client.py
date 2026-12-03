@@ -1,8 +1,10 @@
 """Client construction, endpoint binding and authentication contexts."""
 
+import asyncio
 import contextvars
 import sys
 import threading
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,6 +27,7 @@ from py_eudr.transport import (
     make_transport,
     vendored_path,
 )
+from py_eudr.username_token import EUDRUsernameToken
 
 WSU = (
     "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
@@ -84,12 +87,12 @@ def test_transport_refuses_unknown_urls():
 @pytest.mark.parametrize("test,host", [(True, ACCEPTANCE), (False, PRODUCTION)])
 def test_endpoint_address(server, client_class, test, host):
     client = client_class(test=test)
-    client.authenticate(username="u", authentication_key="k")
     version = "V4" if client_class is ClientV4 else "V3"
-    client.test_echo("x")
-    client.get_dds([UUID])
-    client.get_sd([UUID])
-    client.verify_declaration("25EEABCDEFGHIJ", "ABCDEFGH")
+    with client.authenticated(username="u", authentication_key="k"):
+        client.test_echo("x")
+        client.get_dds([UUID])
+        client.get_sd([UUID])
+        client.verify_declaration("25EEABCDEFGHIJ", "ABCDEFGH")
     assert [sent.address for sent in server.sent] == [
         f"{host}EudrEchoService",
         f"{host}EUDRDueDiligenceStatementService{version}",
@@ -147,31 +150,52 @@ def test_authenticated_resets_on_exception(client_v3, server):
         client_v3.get_dds([UUID])
 
 
-def test_authenticate_applies_to_all_threads(server):
-    client = ClientV4()
+@pytest.mark.parametrize("client_class", [ClientV3, ClientV4])
+def test_authenticate_raises(server, client_class):
+    client = client_class()
     before = len(contextvars.copy_context())
-    client.authenticate(username="carol", authentication_key="c")
+    for target in (client, *client._clients):
+        with pytest.raises(EUDRError, match=r"authenticate\(\) is not supported"):
+            target.authenticate(username="carol", authentication_key="c")
     assert len(contextvars.copy_context()) == before  # nothing stored in the context
-    client.get_dds([UUID])
-    thread = threading.Thread(target=client.get_dds, args=([UUID],))
-    thread.start()
-    thread.join()
-    with ThreadPoolExecutor(1) as executor:
-        executor.submit(client.get_dds, [UUID]).result()
-    # authenticated() overrides the instance credentials in its context only
-    with (
-        pytest.warns(RuntimeWarning),
-        client.authenticated(username="dave", authentication_key="d"),
-    ):
+    # Nothing was stored on the instance either: calls are still refused.
+    with pytest.raises(EUDRError, match="not authenticated"):
         client.get_dds([UUID])
-    client.get_dds([UUID])
-    assert [_identity(sent) for sent in server.sent] == [
-        ("eudr-test", "carol"),
-        ("eudr-test", "carol"),
-        ("eudr-test", "carol"),
-        ("eudr-test", "dave"),
-        ("eudr-test", "carol"),
-    ]
+    assert server.sent == []
+
+
+def test_credentials_cannot_be_stored_on_the_instance(server):
+    client = ClientV3()
+    service_client = client.dds_client
+    with pytest.raises(EUDRError, match="wsse"):
+        service_client.wsse = EUDRUsernameToken("carol", "c")
+    with pytest.raises(EUDRError, match="set_default_soapheaders"):
+        service_client.set_default_soapheaders({"webServiceClientId": "x"})
+    with pytest.raises(EUDRError, match="not authenticated"):
+        client.get_dds([UUID])
+    assert server.sent == []
+
+
+def test_concurrent_users_never_share_credentials(client_v4, server):
+    """Requests for different users overlap on one client, with I/O in between
+    (the case in which shared credentials were sent with another user's request)."""
+
+    def request(user, i):
+        with client_v4.authenticated(username=user, authentication_key=user):
+            time.sleep(0.001)  # e.g. a database query before the call
+            client_v4.verify_declaration("25EEABCDEFGHIJ", f"{user}-{i}")
+
+    users = [f"user{n}" for n in range(8)]
+    with ThreadPoolExecutor(8) as executor:
+        futures = [
+            executor.submit(request, user, i) for i in range(25) for user in users
+        ]
+        for future in futures:
+            future.result()
+    assert len(server.sent) == 200
+    for sent in server.sent:
+        tag = sent.body.find("{*}verificationNumber").text
+        assert _identity(sent)[1] == tag.split("-")[0], tag
 
 
 def test_construction_leaves_context_untouched():
@@ -282,24 +306,9 @@ def test_plugins_run_after_the_authentication_check(server):
     with pytest.raises(EUDRError):
         client.get_dds([UUID])
     assert seen == []
-    client.authenticate(username="u", authentication_key="k")
-    client.get_dds([UUID])
+    with client.authenticated(username="u", authentication_key="k"):
+        client.get_dds([UUID])
     assert seen == ["getDds"]
-
-
-def test_authenticate_warns_when_replacing_credentials(server):
-    client = ClientV3()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        client.authenticate(username="u", authentication_key="k")
-        client.authenticate(username="u", authentication_key="k")  # same: no warning
-        client.dds_client.authenticate(username="u", authentication_key="k")
-    with pytest.warns(RuntimeWarning, match="authenticated"):
-        client.authenticate(username="other", authentication_key="k")
-    with pytest.warns(RuntimeWarning):
-        client.authenticate(username="other", authentication_key="k", client_id="x")
-    with pytest.warns(RuntimeWarning):
-        client.dds_client.authenticate(username="third", authentication_key="k")
 
 
 def test_create_message_requires_credentials():
@@ -374,24 +383,34 @@ def test_service_is_bound_to_selected_address():
     )
 
 
-def test_authenticated_warns_when_instance_credentials_are_set(server):
+def test_authenticated_credentials_stay_in_their_context(server):
+    """Threads that do not copy the context get no credentials (the call is refused,
+    nothing is sent); asyncio.to_thread copies it. No warnings are emitted."""
     client = ClientV3()
+    errors = []
+
+    def call(tag):
+        try:
+            client.verify_declaration("25EEABCDEFGHIJ", tag)
+        except EUDRError as error:
+            errors.append((tag, str(error)))
+
+    async def handed_over():
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, call, "executor")
+        await asyncio.to_thread(call, "to_thread")
+
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        with client.authenticated(username="a", authentication_key="a"):
-            pass
-    client.authenticate(username="u", authentication_key="k")
-    with pytest.warns(RuntimeWarning, match="current context") as record:
         with client.authenticated(username="b", authentication_key="b"):
-            # A plain thread does not see the context credentials.
-            thread = threading.Thread(target=client.get_dds, args=([UUID],))
+            thread = threading.Thread(target=call, args=("thread",))
             thread.start()
             thread.join()
-    assert len(record) == 1
-    assert _identity(server.last) == ("eudr-test", "u")
-    with pytest.warns(RuntimeWarning):
-        with client.dds_client.authenticated(username="b", authentication_key="b"):
-            pass
+            asyncio.run(handed_over())
+    assert [tag for tag, _ in errors] == ["thread", "executor"]
+    assert all("not authenticated" in message for _, message in errors)
+    assert [_identity(sent) for sent in server.sent] == [("eudr-test", "b")]
+    assert server.last.body.find("{*}verificationNumber").text == "to_thread"
 
 
 def test_copy_session_copies_hooks_and_stream():
@@ -401,9 +420,11 @@ def test_copy_session_copies_hooks_and_stream():
     session = requests.Session()
     session.hooks["response"].append(hook)
     session.stream = True
+    session.params = {"a": "1"}
     copy = copy_session(session)
     assert copy.hooks["response"] == [hook]
     assert copy.stream is True
+    assert copy.params == {"a": "1"} and copy.params is not session.params
     copy.hooks["response"].append(hook)
     assert session.hooks["response"] == [hook]
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+* Credentials are only passed per request with `with client.authenticated(...)`.
+  `authenticate()` (on `ClientV3`/`ClientV4` and on the service clients) always raises
+  `EUDRError`, and so do assigning `wsse` and `set_default_soapheaders()` on a service
+  client. Credentials set by `authenticate()` were stored on the shared client and used
+  by every thread, so concurrent requests for different users could be sent with another
+  user's credentials.
+* The `RuntimeWarning`s about replaced and mixed credentials are removed.
+* Inside `with authenticated()`, calls from threads that do not copy the context (plain
+  threads, `loop.run_in_executor`) raise `EUDRError` instead of using credentials set by
+  `authenticate()`.
+
 ## 1.0.0.dev1
 
 ### Breaking changes

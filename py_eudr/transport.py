@@ -11,6 +11,7 @@ not affected.
 import pkgutil
 import re
 import typing as t
+from copy import copy as shallow_copy
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -93,7 +94,7 @@ def copy_session(session: requests.Session) -> requests.Session:
     copy = requests.Session()
     copy.headers.update(session.headers)
     copy.proxies.update(session.proxies)
-    copy.params.update(session.params)
+    copy.params = shallow_copy(session.params)
     copy.cookies.update(session.cookies)
     copy.verify = session.verify
     copy.cert = session.cert
