@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextvars
 import typing as t
-import warnings
 from contextlib import contextmanager
 
 from zeep import Client as ZeepClient
@@ -30,42 +29,17 @@ def default_settings() -> Settings:
     return Settings(strict=False)
 
 
-def warn_on_replaced_credentials(
-    client: ServiceClient,
-    username: str,
-    authentication_key: str,
-    client_id: t.Optional[str],
-    stacklevel: int = 3,
-) -> None:
-    """Warn when :meth:`ServiceClient.authenticate` replaces different credentials."""
-    current = client._instance_wsse
-    if current is None:
-        return
-    headers = client._instance_soapheaders or {}
-    if (current.username, current.password, headers.get("webServiceClientId")) != (
-        username,
-        authentication_key,
-        client.get_client_id(client_id),
-    ):
-        warnings.warn(
-            "authenticate() replaces the credentials shared by all threads; use "
-            "authenticated() for requests on behalf of different users",
-            RuntimeWarning,
-            stacklevel=stacklevel,
-        )
+CREDENTIALS_HINT = (
+    "pass the credentials per request with "
+    "`with client.authenticated(username=..., authentication_key=...):` "
+    "(a client is shared by all threads, so credentials stored on it could be sent "
+    "with another user's requests)"
+)
 
 
-def warn_on_mixed_credentials(client: ServiceClient, stacklevel: int = 3) -> None:
-    """Warn when :meth:`ServiceClient.authenticated` is used on a client that also
-    has instance credentials (set by :meth:`ServiceClient.authenticate`)."""
-    if client._instance_wsse is not None:
-        warnings.warn(
-            "authenticated() credentials only apply to the current context; worker "
-            "threads without a copied context will use the instance credentials set "
-            "by authenticate()",
-            RuntimeWarning,
-            stacklevel=stacklevel,
-        )
+def authenticate_not_supported() -> t.NoReturn:
+    """Raise the error of the removed ``authenticate()`` methods."""
+    raise EUDRError(f"authenticate() is not supported: {CREDENTIALS_HINT}")
 
 
 class _RequireAuthentication(Plugin):
@@ -77,12 +51,11 @@ class _RequireAuthentication(Plugin):
     def egress(self, envelope, http_headers, operation, binding_options):
         if self.client.wsse is None:
             raise EUDRError(
-                "Client is not authenticated: use authenticate() or authenticated()"
+                "Client is not authenticated: make the call inside "
+                "`with client.authenticated(...)` (its credentials are not visible in "
+                "threads that do not copy the context)"
             )
         return envelope, http_headers
-
-
-_NOT_SET: t.Any = object()
 
 
 class ServiceClient(ZeepClient):
@@ -97,11 +70,12 @@ class ServiceClient(ZeepClient):
     as is: a plain :class:`zeep.transports.Transport` loads the definitions from the
     network; use :func:`py_eudr.transport.make_transport` to configure the vendored one.
 
-    Credentials: :meth:`authenticate` sets them on the instance (used by all threads
-    and tasks); :meth:`authenticated` overrides them in the current context only, and
-    is the one to use when requests for different users run concurrently.
-    Calls without credentials, including :meth:`create_message`, raise
-    :class:`py_eudr.exceptions.EUDRError`.
+    Credentials are only passed per request with :meth:`authenticated`, which keeps
+    them in the current context (thread or asyncio task), so one instance can serve
+    requests for different users concurrently. Nothing is stored on the instance:
+    :meth:`authenticate`, assigning ``wsse`` and :meth:`set_default_soapheaders` raise
+    :class:`py_eudr.exceptions.EUDRError`, and so do calls without credentials,
+    including :meth:`create_message`.
     """
 
     service_name: str = ""
@@ -121,16 +95,14 @@ class ServiceClient(ZeepClient):
         if not self.service_name:
             raise ValueError("service_name is required")
         self._test = test
-        # Instance level credentials (authenticate()) and context overrides (authenticated()).
-        # The context variables are only set inside authenticated(), never on construction.
-        self._instance_wsse: t.Optional[EUDRUsernameToken] = None
-        self._instance_soapheaders: t.Optional[t.Dict[str, str]] = None
-        self._wsse_context: contextvars.ContextVar[t.Any] = contextvars.ContextVar(
-            f"eudr_wsse_{id(self)}", default=_NOT_SET
+        # Credentials only live in these context variables, set inside authenticated()
+        # (never on construction or on the instance).
+        self._wsse_context: contextvars.ContextVar[t.Optional[EUDRUsernameToken]] = (
+            contextvars.ContextVar(f"eudr_wsse_{id(self)}", default=None)
         )
-        self._soapheaders_context: contextvars.ContextVar[t.Any] = (
-            contextvars.ContextVar(f"eudr_soapheaders_{id(self)}", default=_NOT_SET)
-        )
+        self._soapheaders_context: contextvars.ContextVar[
+            t.Optional[t.Dict[str, str]]
+        ] = contextvars.ContextVar(f"eudr_soapheaders_{id(self)}", default=None)
         settings = settings or default_settings()
         if transport is None:
             transport = make_transport(vendored_schemas=vendored_schemas)
@@ -194,57 +166,32 @@ class ServiceClient(ZeepClient):
         username: str,
         authentication_key: str,
         client_id: t.Optional[str] = None,
-    ):
-        """Set the credentials of this client instance, shared by all threads and tasks.
+    ) -> t.NoReturn:
+        """Not supported: always raises :class:`py_eudr.exceptions.EUDRError`.
 
-        Nothing is stored in the current context; :meth:`authenticated` blocks
-        override these credentials. For concurrent requests on behalf of different
-        users use :meth:`authenticated`: replacing the instance credentials while
-        other requests are running would send those requests with the new ones, so
-        a :class:`RuntimeWarning` is emitted when different credentials replace
-        already-set ones.
+        Credentials stored on a shared client would be used by every thread, so a
+        request could be sent with another user's credentials. Use
+        ``with client.authenticated(...)`` instead.
         """
-        warn_on_replaced_credentials(self, username, authentication_key, client_id)
-        self._set_credentials(username, authentication_key, client_id)
+        authenticate_not_supported()
 
-    def _set_credentials(
-        self, username: str, authentication_key: str, client_id: t.Optional[str]
-    ) -> None:
-        self.wsse = EUDRUsernameToken(username, authentication_key)
-        self.set_default_soapheaders(
-            {"webServiceClientId": self.get_client_id(client_id)},
-        )
-
+    @contextmanager
     def authenticated(
         self,
         *,
         username: str,
         authentication_key: str,
         client_id: t.Optional[str] = None,
-    ) -> t.ContextManager[ServiceClient]:
-        """Use the given credentials in the current context (thread or asyncio task).
-
-        Code run in another thread does not see them unless the context is copied
-        (``asyncio.to_thread`` and ``contextvars.copy_context().run`` do,
-        ``run_in_executor`` and plain threads do not); such code uses the instance
-        credentials set by :meth:`authenticate`, if any, so a
-        :class:`RuntimeWarning` is emitted when those are set.
-        """
-        warn_on_mixed_credentials(self)
-        return self._authenticated_context(
-            username=username,
-            authentication_key=authentication_key,
-            client_id=client_id,
-        )
-
-    @contextmanager
-    def _authenticated_context(
-        self,
-        *,
-        username: str,
-        authentication_key: str,
-        client_id: t.Optional[str] = None,
     ) -> t.Iterator[ServiceClient]:
+        """Use the given credentials for the calls inside the ``with`` block.
+
+        They apply to the current context (thread or asyncio task) only and are removed
+        when the block ends, also on an exception. Code run in another thread sees them
+        only when the context is copied (``asyncio.to_thread`` and
+        ``contextvars.copy_context().run`` do, ``loop.run_in_executor`` and plain
+        threads do not); without them its calls raise
+        :class:`py_eudr.exceptions.EUDRError`.
+        """
         wsse_token = self._wsse_context.set(
             EUDRUsernameToken(username, authentication_key)
         )
@@ -257,26 +204,28 @@ class ServiceClient(ZeepClient):
             self._wsse_context.reset(wsse_token)
             self._soapheaders_context.reset(header_token)
 
-    # zeep reads `wsse` and `_default_soapheaders` on every call; assignments (including
-    # the ones in zeep's constructor) go to the instance level.
+    # zeep reads `wsse` and `_default_soapheaders` on every call. Its constructor assigns
+    # None to both; any other assignment would store credentials on the shared instance.
 
     @property
     def wsse(self):
-        value = self._wsse_context.get()
-        return self._instance_wsse if value is _NOT_SET else value
+        return self._wsse_context.get()
 
     @wsse.setter
     def wsse(self, value):
-        self._instance_wsse = value
+        if value is not None:
+            raise EUDRError(f"Assigning wsse is not supported: {CREDENTIALS_HINT}")
 
     @property
     def _default_soapheaders(self):
-        value = self._soapheaders_context.get()
-        return self._instance_soapheaders if value is _NOT_SET else value
+        return self._soapheaders_context.get()
 
     @_default_soapheaders.setter
     def _default_soapheaders(self, value):
-        self._instance_soapheaders = value
+        if value is not None:
+            raise EUDRError(
+                f"set_default_soapheaders() is not supported: {CREDENTIALS_HINT}"
+            )
 
 
 class EchoClient(ServiceClient):

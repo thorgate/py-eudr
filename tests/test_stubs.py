@@ -242,7 +242,7 @@ def test_typed_client_signatures_match_runtime():
             if isinstance(node, ast.If) and ast.unparse(node.test) == "t.TYPE_CHECKING"
         ]
         typed = _method_signatures(typing_block.body)
-        # test_echo is fully typed on the shared class.
-        assert set(typed) == set(runtime) - {"test_echo"}, name
+        # These are fully typed on the shared class.
+        assert set(typed) == set(runtime) - {"test_echo", "authenticate"}, name
         for method, signature in typed.items():
             assert signature == runtime[method], f"{name}.{method}"
