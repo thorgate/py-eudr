@@ -401,9 +401,11 @@ def test_copy_session_copies_hooks_and_stream():
     session = requests.Session()
     session.hooks["response"].append(hook)
     session.stream = True
+    session.params = {"a": "1"}
     copy = copy_session(session)
     assert copy.hooks["response"] == [hook]
     assert copy.stream is True
+    assert copy.params == {"a": "1"} and copy.params is not session.params
     copy.hooks["response"].append(hook)
     assert session.hooks["response"] == [hook]
 

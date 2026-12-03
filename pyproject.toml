@@ -21,6 +21,7 @@ include = [{ path = "CHANGELOG.md", format = "sdist" }]
 ruff = "*"
 pytest = "*"
 mypy = "*"
+types-requests = "*"
 
 [tool.ruff]
 target-version = "py39"
