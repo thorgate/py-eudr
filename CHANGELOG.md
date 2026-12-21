@@ -1,28 +1,18 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
 
 ### Breaking changes
+* Python >= 3.9 is required (0.1.0 supported 3.8.6+).
+* The V1 `Client` (and `RetrievalClient`, `SubmissionClient`) is removed: the EUDR
+  Information System discontinued the V1/V2 APIs.
 * Credentials are only passed per request with `with client.authenticated(...)`.
   `authenticate()` (on `ClientV3`/`ClientV4` and on the service clients) always raises
   `EUDRError`, and so do assigning `wsse` and `set_default_soapheaders()` on a service
-  client. Credentials set by `authenticate()` were stored on the shared client and used
-  by every thread, so concurrent requests for different users could be sent with another
-  user's credentials.
-* The `RuntimeWarning`s about replaced and mixed credentials are removed.
-* Inside `with authenticated()`, calls from threads that do not copy the context (plain
-  threads, `loop.run_in_executor`) raise `EUDRError` instead of using credentials set by
-  `authenticate()`.
-* `authenticated()` blocks that end out of order (e.g. a block left open in a paused
-  generator and closed inside another user's block) clear the credentials of the context
-  and raise `EUDRError`. Before, the outer block restored the paused block's credentials,
-  so later calls in that thread were sent as that user.
-
-## 1.0.0.dev1
-
-### Breaking changes
-* The V1 `Client` (and `RetrievalClient`, `SubmissionClient`) is removed: the EUDR
-  Information System discontinued the V1/V2 APIs.
+  client: credentials stored on a client shared by several threads could be sent with
+  another user's requests. Calls without credentials raise `EUDRError` instead of sending
+  an unauthenticated request; this includes calls from threads that do not copy the
+  context (plain threads, `loop.run_in_executor`).
 * `ClientV3` operations are real methods instead of zeep service attributes: arguments
   are snake_case positional/keyword arguments (e.g. `get_dds_by_identifiers(reference_number,
   verification_number)`, `get_sd([uuid, (uuid, version)])`), the `BodyIdentity` header is
@@ -32,9 +22,6 @@
   `NotFoundError` (subclasses of `EUDRFault`, a `zeep.exceptions.Fault`).
   `py_eudr.exceptions.ValidationError` is replaced by `BusinessRulesError` (avoids a clash
   with `zeep.exceptions.ValidationError`).
-* `authenticate()` sets instance-level credentials used by all threads; `authenticated()`
-  overrides them in the current context. Calls without credentials raise `EUDRError`
-  instead of sending an unauthenticated request.
 * `client.test` is read-only.
 * Default zeep settings are `Settings(strict=False)` (unknown response elements are
   tolerated) and SOAP calls time out after 60 seconds (`operation_timeout`).
@@ -44,8 +31,6 @@
 * Live tests are deselected by default (`pytest -m live` runs them).
 * The `--v3` CLI flag is removed (V3 is the default); the CLI logs through
   `logging.getLogger(__name__)` (`__main__` under `python -m py_eudr`).
-* `authenticate()` emits a `RuntimeWarning` when it replaces different credentials.
-  `authenticated()` emits one when instance credentials (`authenticate()`) are also set.
 * `get_sd` items must be a UUID, a `(uuid, version)` tuple or `[uuid, version]` list, a
   `UuidAndVersionNumberType` or a dict; anything else raises `TypeError`.
 * Responses that are not well-formed XML, and HTTP error responses whose XML body is not
@@ -75,7 +60,10 @@
   smoke tests against the acceptance environment.
 
 ### Fixed
-* `authenticated()` now resets credentials when an exception is raised inside the context.
+* `authenticated()` blocks that end out of order (e.g. a block left open in a paused
+  generator and closed inside another user's block) clear the credentials of the context
+  and raise `EUDRError`. Before, the outer block restored the paused block's credentials,
+  so later calls in that thread were sent as that user.
 * Concurrent requests with the same credentials could be sent without `wsu:Timestamp`
   (the shared token was mutated per request).
 * Constructing a client no longer stores values in the current `contextvars` context.
@@ -86,3 +74,6 @@
 * Initial version of the EUDR client that is capable of passing the echo-test
 * `ClientV3` supporting EUDR V3 API (Due Diligence Statement, Simplified Declaration and Verify Declaration services)
 * `--v3` flag for the integration test CLI
+
+### Fixed
+* `authenticated()` now resets credentials when an exception is raised inside the context.

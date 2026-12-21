@@ -11,6 +11,17 @@ System, powered by [zeep](https://docs.python-zeep.org/).
 The V1/V2 APIs have been discontinued by the EUDR Information System and are no longer
 supported (py-eudr 1.0 removed the V1 `Client`).
 
+## Installation
+
+py-eudr is installed from git, pinned to a release tag:
+
+```bash
+pip install "py-eudr @ git+https://github.com/thorgate/py-eudr.git@v1.0.0"
+```
+
+In `pyproject.toml`: `"py-eudr @ git+https://github.com/thorgate/py-eudr.git@v1.0.0"`.
+Python >= 3.9 is required.
+
 ## Usage
 
 ```python
@@ -209,9 +220,10 @@ except BusinessRulesError as error:
 
 #### `authenticate()` with several users could send requests as the wrong user
 
-**Affects 1.0.0.dev1. Fix: option 2 below, implemented and pending review.**
+**Affected 1.0.0.dev1 (never released; 0.1.0 is not affected). Fixed in 1.0.0 with
+option 2 below.**
 
-In 1.0.0.dev1, `authenticate()` stores the credentials on the client object, and a client
+In 1.0.0.dev1, `authenticate()` stored the credentials on the client object, and a client
 is usually shared by the whole process. When requests for different users run at the same
 time (threads or asyncio tasks) and each calls `authenticate()`, a request is sent with
 the credentials of whichever user called `authenticate()` last: the statement itself is
@@ -240,8 +252,8 @@ Options:
    about 20 ms and 2 MB, and without a shared `requests.Session` each request opens a new
    HTTPS connection. Applications that already use `authenticated()` correctly lose the
    shared client for no gain.
-2. **Credentials only through `with client.authenticated(...)`: chosen and implemented,
-   pending review.** `authenticate()` is kept but always raises `EUDRError` (on the client
+2. **Credentials only through `with client.authenticated(...)`: chosen, implemented in
+   1.0.0.** `authenticate()` is kept but always raises `EUDRError` (on the client
    and on the service clients), and so do assigning `wsse` and `set_default_soapheaders()`;
    calls outside a `with` block raise `EUDRError`, as unauthenticated calls already did.
    Sending as the wrong user becomes impossible; single-account applications have to wrap
