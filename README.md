@@ -71,6 +71,12 @@ concurrently on one client. Work handed to another thread sees them only when th
 context is copied: `asyncio.to_thread` and `contextvars.copy_context().run(...)` do,
 `loop.run_in_executor` and plain threads do not.
 
+Don't `yield` inside the block (or `await` in an async generator): while the generator is
+paused, its credentials stay in the context of the code that runs it, so a later call in
+that thread or task would be sent with them. Blocks that end out of order (e.g. such a
+generator closed inside another `authenticated()` block) clear the credentials of the
+context and raise `EUDRError`, instead of restoring credentials that no longer apply.
+
 A call without credentials (outside a `with` block) raises `py_eudr.EUDRError` instead of
 sending an unauthenticated request; this also applies to zeep's `create_message()` on the
 service clients. Credentials are never stored on the client itself: `authenticate()` (on

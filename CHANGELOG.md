@@ -13,6 +13,10 @@
 * Inside `with authenticated()`, calls from threads that do not copy the context (plain
   threads, `loop.run_in_executor`) raise `EUDRError` instead of using credentials set by
   `authenticate()`.
+* `authenticated()` blocks that end out of order (e.g. a block left open in a paused
+  generator and closed inside another user's block) clear the credentials of the context
+  and raise `EUDRError`. Before, the outer block restored the paused block's credentials,
+  so later calls in that thread were sent as that user.
 
 ## 1.0.0.dev1
 

@@ -1,6 +1,7 @@
 """Client construction, endpoint binding and authentication contexts."""
 
 import asyncio
+import contextlib
 import contextvars
 import sys
 import threading
@@ -148,6 +149,57 @@ def test_authenticated_resets_on_exception(client_v3, server):
             raise RuntimeError
     with pytest.raises(EUDRError):
         client_v3.get_dds([UUID])
+
+
+def _paused_block(client, username):
+    """A generator paused inside an authenticated() block (e.g. a streamed response
+    whose client went away): the block ends only when the generator is closed."""
+
+    def generator():
+        with client.authenticated(username=username, authentication_key=username):
+            yield
+
+    paused = generator()
+    next(paused)
+    return paused
+
+
+@pytest.mark.parametrize("client_name", ["client_v3", "client_v4"])
+def test_out_of_order_exit_leaves_no_credentials(request, server, client_name):
+    """alice's block, paused in a generator, is closed inside bob's block. Resetting
+    the context variables in that order used to leave alice's credentials in the
+    context after bob's block, for every later call in the thread."""
+    client = request.getfixturevalue(client_name)
+    paused = _paused_block(client, "alice")
+    with contextlib.suppress(EUDRError):
+        with client.authenticated(username="bob", authentication_key="b"):
+            with contextlib.suppress(EUDRError):
+                paused.close()
+    with pytest.raises(EUDRError, match="not authenticated"):
+        client.get_dds([UUID])
+    assert server.sent == []
+
+
+def test_out_of_order_exit_is_reported(client_v4, server):
+    """Both blocks report the misuse, and bob's calls after it are refused."""
+    paused = _paused_block(client_v4, "alice")
+    with pytest.raises(EUDRError, match="exited out of order"):
+        with client_v4.authenticated(username="bob", authentication_key="b"):
+            with pytest.raises(EUDRError, match="exited out of order"):
+                paused.close()
+            with pytest.raises(EUDRError, match="not authenticated"):
+                client_v4.get_dds([UUID])
+    assert server.sent == []
+
+
+def test_paused_block_closed_in_order_is_silent(client_v4, server):
+    """Closing a paused block when nothing else changed the credentials (e.g. a
+    generator collected later) just ends it."""
+    paused = _paused_block(client_v4, "alice")
+    paused.close()
+    with pytest.raises(EUDRError, match="not authenticated"):
+        client_v4.get_dds([UUID])
+    assert server.sent == []
 
 
 @pytest.mark.parametrize("client_class", [ClientV3, ClientV4])

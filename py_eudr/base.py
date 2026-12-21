@@ -191,18 +191,37 @@ class ServiceClient(ZeepClient):
         ``contextvars.copy_context().run`` do, ``loop.run_in_executor`` and plain
         threads do not); without them its calls raise
         :class:`py_eudr.exceptions.EUDRError`.
+
+        Do not ``yield`` (or ``await`` in an async generator) inside the block: while
+        the generator is paused, its credentials stay in the context of the code
+        that runs it. Blocks that end out of order (e.g. such a generator closed
+        inside another block) clear the credentials of the context and raise
+        :class:`py_eudr.exceptions.EUDRError`.
         """
-        wsse_token = self._wsse_context.set(
-            EUDRUsernameToken(username, authentication_key)
-        )
-        header_token = self._soapheaders_context.set(
-            {"webServiceClientId": self.get_client_id(client_id)}
-        )
+        wsse = EUDRUsernameToken(username, authentication_key)
+        soapheaders = {"webServiceClientId": self.get_client_id(client_id)}
+        wsse_token = self._wsse_context.set(wsse)
+        header_token = self._soapheaders_context.set(soapheaders)
         try:
             yield self
         finally:
-            self._wsse_context.reset(wsse_token)
-            self._soapheaders_context.reset(header_token)
+            if (
+                self._wsse_context.get() is wsse
+                and self._soapheaders_context.get() is soapheaders
+            ):
+                self._wsse_context.reset(wsse_token)
+                self._soapheaders_context.reset(header_token)
+            else:
+                # Another block was entered after this one and is still open, or
+                # was ended out of order: resetting would restore credentials that
+                # are no longer valid here (another user's, in the worst case).
+                self._wsse_context.set(None)
+                self._soapheaders_context.set(None)
+                raise EUDRError(
+                    "authenticated() blocks exited out of order (a block left open "
+                    "in a paused generator?): the credentials of this context are "
+                    "cleared"
+                )
 
     # zeep reads `wsse` and `_default_soapheaders` on every call. Its constructor assigns
     # None to both; any other assignment would store credentials on the shared instance.

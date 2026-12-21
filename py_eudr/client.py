@@ -226,6 +226,10 @@ class _VersionedClient:
         the context is copied (``asyncio.to_thread`` and
         ``contextvars.copy_context().run`` do, ``loop.run_in_executor`` and plain
         threads do not); without them its calls raise :class:`py_eudr.EUDRError`.
+
+        Do not ``yield`` inside the block: a paused generator keeps its credentials
+        in the context of the code that runs it. Blocks that end out of order clear
+        the credentials and raise :class:`py_eudr.EUDRError`.
         """
         # A separate generator, so that ClientV3/ClientV4 can declare a narrower
         # return type for type checkers.
